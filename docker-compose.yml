@@ -1,0 +1,12 @@
+services:
+  bot:
+    build: .
+    container_name: telegram-summary-bot
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Europe/Moscow
+      - DB_PATH=data/chat_messages.db

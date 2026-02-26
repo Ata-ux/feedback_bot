@@ -1,0 +1,15 @@
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.session
+*.session-journal
+data/
+__pycache__/
+*.pyc
+*.pyo
+/tmp/
+*.xlsx
+*.docx
+.DS_Store
