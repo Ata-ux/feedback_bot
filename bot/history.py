@@ -75,7 +75,15 @@ async def import_chat_history(chat_id: int, days: int = 1, progress_callback=Non
     total_processed = 0
 
     try:
-        entity = await client.get_entity(chat_id)
+        from telethon.tl.types import PeerChannel, PeerChat
+        if chat_id < -1000000000000:
+            peer = PeerChannel(channel_id=int(str(chat_id)[4:]))
+        elif chat_id < 0:
+            peer = PeerChat(chat_id=abs(chat_id))
+        else:
+            peer = chat_id
+
+        entity = await client.get_entity(peer)
         chat_title = getattr(entity, "title", "Без названия")
     except Exception as e:
         logger.error("Не удалось получить чат %s: %s", chat_id, e)
