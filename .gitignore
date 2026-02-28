@@ -13,3 +13,4 @@ __pycache__/
 *.xlsx
 *.docx
 .DS_Store
+.claude/
