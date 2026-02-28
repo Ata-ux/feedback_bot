@@ -13,14 +13,15 @@ from telegram.ext import ContextTypes
 from telegram.constants import ChatType
 
 from .config import (
-    ADMIN_USER_IDS, RATE_LIMIT_SECONDS, TG_MAX_MSG_LEN,
+    SUPER_ADMIN_ID, RATE_LIMIT_SECONDS, TG_MAX_MSG_LEN,
     MAX_EXPORT_DAYS, MAX_EXPORT_MESSAGES, logger,
 )
 from .database import (
     store_message, get_messages, get_messages_full,
     get_active_chats, get_db, link_admin_chat,
     unlink_admin_chat, get_unlinked_chats, register_chat,
-    log_action,
+    log_action, is_admin, is_super_admin, add_admin,
+    remove_admin, list_admins, get_admin_role,
 )
 from .ai import (
     SYSTEM_SUMMARY, SYSTEM_FEEDBACK, SYSTEM_REPORT,
@@ -34,9 +35,13 @@ INSTRUCTION_PATH = Path(__file__).parent / "instruction.txt"
 
 # --- Rate Limiting ---
 _rate_limit_map: Dict[int, float] = {}
+_command_count_map: Dict[int, list] = {}  # user_id -> [timestamps]
+
+MAX_COMMANDS_PER_MINUTE = 5
 
 
 def _is_rate_limited(user_id: int) -> bool:
+    """Простой rate limiter (старый)."""
     now = time.time()
     if now - _rate_limit_map.get(user_id, 0) < RATE_LIMIT_SECONDS:
         return True
@@ -44,6 +49,39 @@ def _is_rate_limited(user_id: int) -> bool:
     stale = [uid for uid, t in _rate_limit_map.items() if now - t > 300]
     for uid in stale:
         del _rate_limit_map[uid]
+    return False
+
+
+def _check_command_rate_limit(user_id: int) -> bool:
+    """
+    Проверка: не более MAX_COMMANDS_PER_MINUTE команд в минуту.
+    Возвращает True если лимит превышен.
+    """
+    now = time.time()
+    minute_ago = now - 60
+
+    # Получаем timestamps команд за последнюю минуту
+    if user_id not in _command_count_map:
+        _command_count_map[user_id] = []
+
+    # Очищаем старые записи
+    _command_count_map[user_id] = [t for t in _command_count_map[user_id] if t > minute_ago]
+
+    # Проверяем лимит
+    if len(_command_count_map[user_id]) >= MAX_COMMANDS_PER_MINUTE:
+        logger.warning("Rate limit exceeded for user_id=%s: %d commands in last minute",
+                      user_id, len(_command_count_map[user_id]))
+        return True
+
+    # Добавляем текущую команду
+    _command_count_map[user_id].append(now)
+
+    # Очистка старых пользователей
+    stale = [uid for uid, timestamps in _command_count_map.items()
+            if not timestamps or max(timestamps) < now - 300]
+    for uid in stale:
+        del _command_count_map[uid]
+
     return False
 
 
@@ -57,12 +95,9 @@ async def _send_long(bot: Bot, chat_id: int, text: str, **kwargs):
             logger.error("Ошибка отправки: %s", e)
 
 
-def _is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_USER_IDS
-
-
 async def _check_admin(update: Update) -> bool:
-    if _is_admin(update.effective_user.id):
+    """Проверяет права админа асинхронно."""
+    if await is_admin(update.effective_user.id):
         return True
     if update.effective_chat.type == ChatType.PRIVATE:
         await update.message.reply_text("У вас нет прав для выполнения этой команды.")
@@ -100,12 +135,38 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE:
         return
 
-    if not _is_admin(update.effective_user.id):
+    user_id = update.effective_user.id
+
+    # Логируем попытку доступа
+    if not await is_admin(user_id):
+        username = update.effective_user.username or "no_username"
+        full_name = update.effective_user.full_name or "Unknown"
+
+        await log_action(user_id, "unauthorized_access_attempt", details=f"{username} ({full_name})")
+        logger.warning("Неавторизованная попытка доступа: user_id=%s username=%s name=%s",
+                      user_id, username, full_name)
+
+        # Уведомляем супер-админа
+        try:
+            await context.bot.send_message(
+                SUPER_ADMIN_ID,
+                f"⚠️ ПОПЫТКА ДОСТУПА\n\n"
+                f"User ID: {user_id}\n"
+                f"Username: @{username}\n"
+                f"Имя: {full_name}\n\n"
+                f"Используйте /add_admin {user_id} для добавления."
+            )
+        except Exception as e:
+            logger.error("Не удалось отправить уведомление супер-админу: %s", e)
+
         await update.message.reply_text(
             "У вас нет доступа к этому боту.\n\n"
             "Обратитесь к администратору для получения доступа."
         )
         return
+
+    role = await get_admin_role(user_id)
+    is_super = (role == "super_admin")
 
     welcome = (
         "Привет! Я бот для аналитики групповых чатов.\n\n"
@@ -120,9 +181,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/summary — саммари по всем чатам за 24ч\n"
         "/export — Excel по всем чатам\n"
         "/report — полный AI-отчёт (Excel + Word)\n"
-        "/stats — статистика\n\n"
-        "Подробная инструкция — в файле ниже."
+        "/stats — статистика\n"
+        "/list_admins — список администраторов\n"
     )
+
+    if is_super:
+        welcome += (
+            "\n👑 Команды супер-админа:\n"
+            "/add_admin <user_id> [role] — добавить админа\n"
+            "/remove_admin <user_id> — удалить админа\n"
+        )
+
+    welcome += "\nПодробная инструкция — в файле ниже."
     await update.message.reply_text(welcome)
 
     if INSTRUCTION_PATH.exists():
@@ -184,7 +254,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
 
-    if not _is_admin(user_id):
+    if not await is_admin(user_id):
         await query.answer("Нет доступа.")
         return
 
@@ -475,8 +545,16 @@ async def _do_import(bot: Bot, private_chat_id: int, chat_id: int, days: int):
 async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE or not await _check_admin(update):
         return
-    if _is_rate_limited(update.effective_user.id):
-        await update.message.reply_text("Подождите немного перед следующей командой.")
+
+    user_id = update.effective_user.id
+
+    # Строгий rate limiting
+    if _check_command_rate_limit(user_id):
+        await update.message.reply_text(
+            f"⚠️ Превышен лимит команд!\n\n"
+            f"Максимум {MAX_COMMANDS_PER_MINUTE} команд в минуту.\n"
+            f"Подождите немного."
+        )
         return
 
     admin_id = update.effective_user.id
@@ -533,6 +611,15 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE or not await _check_admin(update):
+        return
+
+    user_id = update.effective_user.id
+
+    # Rate limiting
+    if _check_command_rate_limit(user_id):
+        await update.message.reply_text(
+            f"⚠️ Превышен лимит команд! Максимум {MAX_COMMANDS_PER_MINUTE} команд в минуту."
+        )
         return
 
     days = 30  # Default
@@ -599,6 +686,15 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE or not await _check_admin(update):
         return
 
+    user_id = update.effective_user.id
+
+    # Rate limiting
+    if _check_command_rate_limit(user_id):
+        await update.message.reply_text(
+            f"⚠️ Превышен лимит команд! Максимум {MAX_COMMANDS_PER_MINUTE} команд в минуту."
+        )
+        return
+
     admin_id = update.effective_user.id
     chats = await get_active_chats(admin_id)
     if not chats:
@@ -658,13 +754,16 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ===================== AUTO REPORTS =====================
 
 async def send_auto_summary(bot: Bot, days: int = 1):
-    if not ADMIN_USER_IDS:
+    # Получаем список всех админов из БД
+    admins = await list_admins()
+    if not admins:
         return
 
     period_label = "24 часа" if days == 1 else "7 дней"
     header = "ЕЖЕДНЕВНЫЙ ОТЧЁТ" if days == 1 else "НЕДЕЛЬНЫЙ ОТЧЁТ"
 
-    for admin_id in ADMIN_USER_IDS:
+    for admin in admins:
+        admin_id = admin["user_id"]
         try:
             chats = await get_active_chats(admin_id)
             if not chats:
@@ -734,6 +833,130 @@ async def send_auto_summary(bot: Bot, days: int = 1):
             logger.error("Ошибка отправки отчёта админу %s: %s", admin_id, e)
 
 
+# ===================== ADMIN MANAGEMENT COMMANDS =====================
+
+async def add_admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Добавляет нового админа (только супер-админ)."""
+    if update.effective_chat.type != ChatType.PRIVATE:
+        return
+
+    user_id = update.effective_user.id
+
+    # Только супер-админ может добавлять админов
+    if not await is_super_admin(user_id):
+        await update.message.reply_text("Только супер-админ может добавлять администраторов.")
+        return
+
+    if not context.args or len(context.args) < 1:
+        await update.message.reply_text(
+            "Использование: /add_admin <user_id> [role]\n\n"
+            "Роли: admin (по умолчанию), viewer\n"
+            "Пример: /add_admin 123456789 admin"
+        )
+        return
+
+    try:
+        new_admin_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("User ID должен быть числом.")
+        return
+
+    role = context.args[1] if len(context.args) > 1 else "admin"
+    if role not in ("admin", "viewer"):
+        await update.message.reply_text("Роль должна быть 'admin' или 'viewer'.")
+        return
+
+    # Супер-админ не может быть изменён
+    if new_admin_id == SUPER_ADMIN_ID:
+        await update.message.reply_text("Супер-админ уже имеет максимальные права.")
+        return
+
+    # Получаем информацию о пользователе
+    try:
+        chat_member = await context.bot.get_chat(new_admin_id)
+        username = chat_member.username or "no_username"
+        full_name = chat_member.full_name or "Unknown"
+    except Exception as e:
+        logger.warning("Не удалось получить info о user_id=%s: %s", new_admin_id, e)
+        username = "unknown"
+        full_name = "Unknown"
+
+    await add_admin(new_admin_id, username, full_name, role, user_id)
+    await log_action(user_id, "add_admin", details=f"Added {new_admin_id} as {role}")
+
+    await update.message.reply_text(
+        f"✅ Админ добавлен!\n\n"
+        f"User ID: {new_admin_id}\n"
+        f"Username: @{username}\n"
+        f"Имя: {full_name}\n"
+        f"Роль: {role}"
+    )
+
+
+async def remove_admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Удаляет админа (только супер-админ)."""
+    if update.effective_chat.type != ChatType.PRIVATE:
+        return
+
+    user_id = update.effective_user.id
+
+    if not await is_super_admin(user_id):
+        await update.message.reply_text("Только супер-админ может удалять администраторов.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Использование: /remove_admin <user_id>")
+        return
+
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("User ID должен быть числом.")
+        return
+
+    if target_id == SUPER_ADMIN_ID:
+        await update.message.reply_text("Супер-админ не может быть удалён.")
+        return
+
+    if not await is_admin(target_id):
+        await update.message.reply_text("Этот пользователь не является админом.")
+        return
+
+    await remove_admin(target_id)
+    await log_action(user_id, "remove_admin", details=f"Removed {target_id}")
+
+    await update.message.reply_text(f"✅ Админ {target_id} удалён.")
+
+
+async def list_admins_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает список всех админов."""
+    if update.effective_chat.type != ChatType.PRIVATE or not await _check_admin(update):
+        return
+
+    admins = await list_admins()
+
+    if not admins:
+        await update.message.reply_text("Нет зарегистрированных админов.")
+        return
+
+    from datetime import datetime
+
+    lines = ["<b>Список администраторов:</b>\n"]
+    for adm in admins:
+        role_emoji = "👑" if adm["role"] == "super_admin" else "🔧" if adm["role"] == "admin" else "👁"
+        added_date = datetime.fromtimestamp(adm["added_at"]).strftime("%Y-%m-%d")
+
+        lines.append(
+            f"{role_emoji} <b>{adm['username']}</b>\n"
+            f"   ID: <code>{adm['user_id']}</code>\n"
+            f"   Имя: {adm['full_name']}\n"
+            f"   Роль: {adm['role']}\n"
+            f"   Добавлен: {added_date}\n"
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 # ===================== MESSAGE HANDLER =====================
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -759,7 +982,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         and update.message.text
         and not update.message.text.startswith("/")
     ):
-        if _is_admin(update.effective_user.id):
+        if await is_admin(update.effective_user.id):
             await update.message.reply_text(
                 "Используйте /mychats для управления чатами или /start для справки."
             )

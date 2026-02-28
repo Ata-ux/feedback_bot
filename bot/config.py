@@ -1,7 +1,6 @@
 import os
 import sys
 import logging
-from typing import Set
 
 from dotenv import load_dotenv
 
@@ -49,36 +48,28 @@ OPENAI_MAX_CALLS_PER_HOUR = _safe_int("OPENAI_MAX_CALLS_PER_HOUR", 100)
 OPENAI_MAX_TOKENS_PER_DAY = _safe_int("OPENAI_MAX_TOKENS_PER_DAY", 1000000)
 RATE_LIMIT_SECONDS = 5
 TG_MAX_MSG_LEN = 4096
-PHOTO_MAX_HEIGHT = 300       # px — миниатюра для Excel
-PHOTO_DOWNLOAD_TIMEOUT = 30  # секунд на скачивание одного фото
+PHOTO_MAX_HEIGHT = 400       # px — миниатюра для Excel
+PHOTO_DOWNLOAD_TIMEOUT = 50  # секунд на скачивание одного фото
 
-# --- Admins ---
-ADMIN_USER_IDS: Set[int] = set()
-_raw_admins = os.getenv("ADMIN_USER_IDS", "") or os.getenv("ADMIN_USER_ID", "")
+# --- Super Admin (единственный админ в .env, остальные в БД) ---
+_super_admin_raw = os.getenv("SUPER_ADMIN_ID", "")
 
-if not _raw_admins.strip():
-    logger.error("ADMIN_USER_IDS не установлен. Бот не может работать без администраторов.")
+if not _super_admin_raw.strip():
+    logger.error("SUPER_ADMIN_ID не установлен. Бот не может работать без супер-администратора.")
     sys.exit(1)
 
-for _part in _raw_admins.split(","):
-    _part = _part.strip()
-    if _part.isdigit():
-        user_id = int(_part)
-        # Валидация Telegram User ID (32-bit signed int, положительный)
-        if 0 < user_id < 2147483647:
-            ADMIN_USER_IDS.add(user_id)
-        else:
-            logger.error("Некорректный ADMIN_USER_ID: %s (должен быть 1-2147483646)", _part)
-            sys.exit(1)
-    elif _part:  # Не пустая строка
-        logger.error("ADMIN_USER_IDS содержит некорректное значение: %s", _part)
-        sys.exit(1)
-
-if not ADMIN_USER_IDS:
-    logger.error("Не удалось загрузить ADMIN_USER_IDS.")
+if not _super_admin_raw.isdigit():
+    logger.error("SUPER_ADMIN_ID должен быть числом: %s", _super_admin_raw)
     sys.exit(1)
 
-logger.info("Загружено администраторов: %d", len(ADMIN_USER_IDS))
+SUPER_ADMIN_ID = int(_super_admin_raw)
+
+# Валидация Telegram User ID (32-bit signed int, положительный)
+if not (0 < SUPER_ADMIN_ID < 2147483647):
+    logger.error("Некорректный SUPER_ADMIN_ID: %s (должен быть 1-2147483646)", SUPER_ADMIN_ID)
+    sys.exit(1)
+
+logger.info("Супер-админ ID: %d", SUPER_ADMIN_ID)
 
 # --- Validation ---
 if not TELEGRAM_BOT_TOKEN or len(TELEGRAM_BOT_TOKEN) < 40:

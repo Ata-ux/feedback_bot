@@ -66,6 +66,16 @@ async def setup_database():
         )
     """)
     await db.execute("""
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            role TEXT NOT NULL DEFAULT 'admin',
+            added_by INTEGER,
+            added_at REAL NOT NULL
+        )
+    """)
+    await db.execute("""
         CREATE TABLE IF NOT EXISTS action_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -281,3 +291,83 @@ async def cleanup_old_messages():
     await db.commit()
     if deleted:
         logger.info("Очистка: удалено %d сообщений старше %d дней.", deleted, DATA_RETENTION_DAYS)
+
+
+# ===================== ADMIN MANAGEMENT =====================
+
+async def is_admin(user_id: int) -> bool:
+    """Проверяет, является ли пользователь админом (любой роли)."""
+    db = await get_db()
+    cur = await db.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
+    return await cur.fetchone() is not None
+
+
+async def is_super_admin(user_id: int) -> bool:
+    """Проверяет, является ли пользователь супер-админом."""
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT 1 FROM admins WHERE user_id = ? AND role = 'super_admin'",
+        (user_id,)
+    )
+    return await cur.fetchone() is not None
+
+
+async def get_admin_role(user_id: int) -> Optional[str]:
+    """Возвращает роль админа или None."""
+    db = await get_db()
+    cur = await db.execute("SELECT role FROM admins WHERE user_id = ?", (user_id,))
+    row = await cur.fetchone()
+    return row[0] if row else None
+
+
+async def add_admin(user_id: int, username: str, full_name: str, role: str, added_by: int):
+    """Добавляет админа в БД."""
+    db = await get_db()
+    await db.execute(
+        "INSERT OR REPLACE INTO admins (user_id, username, full_name, role, added_by, added_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (user_id, username, full_name, role, added_by, datetime.now().timestamp())
+    )
+    await db.commit()
+    logger.info("Админ добавлен: user_id=%s username=%s role=%s by=%s", user_id, username, role, added_by)
+
+
+async def remove_admin(user_id: int):
+    """Удаляет админа из БД."""
+    db = await get_db()
+    await db.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+    await db.commit()
+    logger.info("Админ удалён: user_id=%s", user_id)
+
+
+async def list_admins() -> List[Dict]:
+    """Возвращает список всех админов."""
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT user_id, username, full_name, role, added_at FROM admins ORDER BY added_at"
+    )
+    rows = await cur.fetchall()
+    return [
+        {
+            "user_id": r[0],
+            "username": r[1] or "—",
+            "full_name": r[2] or "—",
+            "role": r[3],
+            "added_at": r[4]
+        }
+        for r in rows
+    ]
+
+
+async def ensure_super_admin(user_id: int):
+    """Гарантирует наличие супер-админа в БД (вызывается при старте)."""
+    db = await get_db()
+    cur = await db.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
+    if not await cur.fetchone():
+        await db.execute(
+            "INSERT INTO admins (user_id, username, full_name, role, added_by, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, "SUPER_ADMIN", "SUPER_ADMIN", "super_admin", 0, datetime.now().timestamp())
+        )
+        await db.commit()
+        logger.info("Супер-админ инициализирован: user_id=%s", user_id)

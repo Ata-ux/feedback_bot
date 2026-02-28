@@ -10,15 +10,16 @@ from telegram.request import HTTPXRequest
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .config import (
-    TELEGRAM_BOT_TOKEN, ADMIN_USER_IDS,
+    TELEGRAM_BOT_TOKEN, SUPER_ADMIN_ID,
     DAILY_SUMMARY_HOUR, WEEKLY_REPORT_DAY, WEEKLY_REPORT_HOUR,
     logger,
 )
-from .database import setup_database, close_db, cleanup_old_messages
+from .database import setup_database, close_db, cleanup_old_messages, ensure_super_admin
 from .handlers import (
     start_command, mychats_cmd, callback_handler,
     summary_cmd, stats_cmd, export_cmd, report_cmd,
     send_auto_summary, message_handler,
+    add_admin_cmd, remove_admin_cmd, list_admins_cmd,
 )
 from . import history
 
@@ -27,6 +28,9 @@ scheduler: AsyncIOScheduler = None
 
 async def _post_init(application):
     await setup_database()
+    # Инициализация супер-админа в БД
+    await ensure_super_admin(SUPER_ADMIN_ID)
+    logger.info("Супер-админ проверен: %d", SUPER_ADMIN_ID)
 
 
 async def _post_shutdown(application):
@@ -60,6 +64,11 @@ def main():
     application.add_handler(CommandHandler("export", export_cmd))
     application.add_handler(CommandHandler("report", report_cmd))
 
+    # Admin management commands
+    application.add_handler(CommandHandler("add_admin", add_admin_cmd))
+    application.add_handler(CommandHandler("remove_admin", remove_admin_cmd))
+    application.add_handler(CommandHandler("list_admins", list_admins_cmd))
+
     # Inline buttons
     application.add_handler(CallbackQueryHandler(callback_handler))
 
@@ -84,7 +93,7 @@ def main():
     )
     scheduler.start()
 
-    logger.info("Бот запущен. Админов: %d", len(ADMIN_USER_IDS))
+    logger.info("Бот запущен. Супер-админ ID: %d", SUPER_ADMIN_ID)
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
