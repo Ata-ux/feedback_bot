@@ -1,3 +1,4 @@
+import asyncio
 import aiosqlite
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,16 +10,21 @@ from telegram.constants import ChatType
 from .config import DB_PATH, DATA_RETENTION_DAYS, logger
 
 _db: Optional[aiosqlite.Connection] = None
+_db_lock = asyncio.Lock()
 
 
 async def get_db() -> aiosqlite.Connection:
-    """Singleton-соединение с БД (WAL, busy_timeout)."""
+    """Singleton-соединение с БД (WAL, busy_timeout) с thread-safe инициализацией."""
     global _db
     if _db is None:
-        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-        _db = await aiosqlite.connect(DB_PATH)
-        await _db.execute("PRAGMA journal_mode=WAL")
-        await _db.execute("PRAGMA busy_timeout=5000")
+        async with _db_lock:
+            # Double-check locking pattern
+            if _db is None:
+                Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+                _db = await aiosqlite.connect(DB_PATH)
+                await _db.execute("PRAGMA journal_mode=WAL")
+                await _db.execute("PRAGMA busy_timeout=5000")
+                logger.info("База данных подключена: %s", DB_PATH)
     return _db
 
 

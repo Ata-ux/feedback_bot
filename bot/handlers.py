@@ -13,7 +13,8 @@ from telegram.ext import ContextTypes
 from telegram.constants import ChatType
 
 from .config import (
-    ADMIN_USER_IDS, RATE_LIMIT_SECONDS, TG_MAX_MSG_LEN, logger,
+    ADMIN_USER_IDS, RATE_LIMIT_SECONDS, TG_MAX_MSG_LEN,
+    MAX_EXPORT_DAYS, MAX_EXPORT_MESSAGES, logger,
 )
 from .database import (
     store_message, get_messages, get_messages_full,
@@ -325,7 +326,23 @@ async def _do_summary(bot: Bot, private_chat_id: int, chat_id: int, days: int):
 
 
 async def _do_export(bot: Bot, private_chat_id: int, chat_id: int, days: int):
-    await bot.send_message(private_chat_id, f"Собираю данные за {days} дн...")
+    # Проверка размера
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND timestamp >= ?",
+        (chat_id, (datetime.now() - timedelta(days=days)).timestamp())
+    )
+    msg_count = (await cur.fetchone())[0]
+
+    if msg_count > MAX_EXPORT_MESSAGES:
+        await bot.send_message(
+            private_chat_id,
+            f"Слишком много сообщений ({msg_count:,}).\n"
+            f"Максимум: {MAX_EXPORT_MESSAGES:,}. Уменьшите период."
+        )
+        return
+
+    await bot.send_message(private_chat_id, f"Собираю {msg_count:,} сообщений за {days} дн...")
 
     msgs = await get_messages_full(chat_id, timedelta(days=days))
     if not msgs:
@@ -518,12 +535,18 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != ChatType.PRIVATE or not await _check_admin(update):
         return
 
-    days = None
+    days = 30  # Default
     if context.args:
         try:
             val = int(context.args[0])
-            if 1 <= val <= 3650:
+            if 1 <= val <= MAX_EXPORT_DAYS:
                 days = val
+            else:
+                await update.message.reply_text(
+                    f"Максимальный период экспорта: {MAX_EXPORT_DAYS} дней.\n"
+                    f"Используйте: /export {MAX_EXPORT_DAYS}"
+                )
+                return
         except ValueError:
             await update.message.reply_text("Укажите число дней: /export 7")
             return
@@ -534,11 +557,25 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Нет привязанных чатов. Используйте /mychats")
         return
 
-    if days:
-        await update.message.reply_text(f"Собираю данные за {days} дн...")
-    else:
-        days = 365 * 10
-        await update.message.reply_text("Собираю все данные...")
+    # Проверка размера перед экспортом
+    db = await get_db()
+    total_msgs = 0
+    for chat_id, _ in chats:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND timestamp >= ?",
+            (chat_id, (datetime.now() - timedelta(days=days)).timestamp())
+        )
+        total_msgs += (await cur.fetchone())[0]
+
+    if total_msgs > MAX_EXPORT_MESSAGES:
+        await update.message.reply_text(
+            f"Слишком много сообщений ({total_msgs:,}).\n"
+            f"Максимум: {MAX_EXPORT_MESSAGES:,}.\n"
+            f"Уменьшите период или экспортируйте чаты по отдельности."
+        )
+        return
+
+    await update.message.reply_text(f"Экспорт {total_msgs:,} сообщений за {days} дн...")
 
     chats_data = []
     for chat_id, title in chats:
@@ -673,22 +710,25 @@ async def send_auto_summary(bot: Bot, days: int = 1):
 
             await bot.send_message(admin_id, f"<b>{header}</b>", parse_mode="HTML")
 
-            with open(excel_path, "rb") as f:
-                await bot.send_document(admin_id, f, filename=f"data_{days}d.xlsx")
-            with open(word_path, "rb") as f:
-                await bot.send_document(admin_id, f, filename=f"ai_report_{days}d.docx")
+            try:
+                with open(excel_path, "rb") as f:
+                    await bot.send_document(admin_id, f, filename=f"data_{days}d.xlsx")
+                with open(word_path, "rb") as f:
+                    await bot.send_document(admin_id, f, filename=f"ai_report_{days}d.docx")
 
-            for chat in chats_analysis:
-                safe_title = html.escape(chat["title"])
-                preview = chat["report"][:500].replace("<", "&lt;").replace(">", "&gt;")
-                if len(chat["report"]) > 500:
-                    preview += "...\n\n(Полный отчёт в Word-файле)"
-                await _send_long(bot, admin_id, f"<b>{safe_title}</b>\n\n{preview}", parse_mode="HTML")
+                for chat in chats_analysis:
+                    safe_title = html.escape(chat["title"])
+                    preview = chat["report"][:500].replace("<", "&lt;").replace(">", "&gt;")
+                    if len(chat["report"]) > 500:
+                        preview += "...\n\n(Полный отчёт в Word-файле)"
+                    await _send_long(bot, admin_id, f"<b>{safe_title}</b>\n\n{preview}", parse_mode="HTML")
 
-            for path in (excel_path, word_path):
-                tmp_dir = os.path.dirname(path)
-                if tmp_dir.startswith(tempfile.gettempdir()):
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            finally:
+                # Cleanup temp files даже при ошибке отправки
+                for path in (excel_path, word_path):
+                    tmp_dir = os.path.dirname(path)
+                    if tmp_dir.startswith(tempfile.gettempdir()):
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
 
         except Exception as e:
             logger.error("Ошибка отправки отчёта админу %s: %s", admin_id, e)
